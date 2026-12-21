@@ -8,7 +8,7 @@ use std::str::{Chars, SplitWhitespace};
 use anyhow::{Result, anyhow};
 use axum::Json;
 use axum::extract::{Path as AxPath, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as base64;
 use futures::future::join_all;
@@ -194,6 +194,35 @@ fn validate_accept(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Determines the authority (`host[:port]`) the client used to reach the server.
+///
+/// HTTP/2 (and HTTP/1.1 requests in absolute-form) carry the authority in the
+/// request URI (the `:authority` pseudo-header for HTTP/2), while ordinary
+/// HTTP/1.1 requests carry it in the `Host` header. The URI authority takes
+/// precedence, as required by RFC 9110 §7.2; the `Host` header is used as a
+/// fallback. Any userinfo in the URI authority is discarded.
+///
+/// ## Parameters
+/// - `uri`: The request URI.
+/// - `headers`: The request headers.
+///
+/// ## Returns
+/// - `Some(authority)` if the authority could be determined.
+/// - `None` if neither the URI nor a valid `Host` header provides it.
+fn request_authority(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+    if let Some(authority) = uri.authority() {
+        return Some(match authority.port() {
+            Some(port) => format!("{}:{}", authority.host(), port),
+            None => authority.host().to_string(),
+        });
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|host| !host.is_empty())
+        .map(str::to_string)
+}
+
 fn content_type_headers() -> HeaderMap {
     HeaderMap::from_iter([(header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE))])
 }
@@ -351,6 +380,7 @@ async fn authenticate<'a>(user_db: &'a UserDB, headers: &HeaderMap) -> Result<&'
 /// Handles LFS batch API requests.
 pub(crate) async fn handle(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     AxPath((user, repo)): AxPath<(String, String)>,
     Json(payload): Json<BatchRequest>,
@@ -382,10 +412,7 @@ pub(crate) async fn handle(
     let mut base_path: PathBuf = PathBuf::new();
     base_path.push(&state.config.storage_dir);
     base_path.push(format!("{}/{}/objects", user, repo));
-    let host = match headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    {
+    let host = match request_authority(&uri, &headers) {
         Some(host) => host,
         None => {
             warn!("Missing or invalid Host header");
@@ -396,6 +423,7 @@ pub(crate) async fn handle(
             );
         }
     };
+    let host = host.as_str();
     let auth_user: &User;
     match authenticate(&state.user_db, &headers).await {
         Ok(user) => auth_user = user,
@@ -894,5 +922,62 @@ pub(crate) async fn handle(
                 }),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_host(host: &str) -> HeaderMap {
+        HeaderMap::from_iter([(header::HOST, HeaderValue::from_str(host).unwrap())])
+    }
+
+    #[test]
+    fn authority_from_host_header() {
+        let uri: Uri = "/bob/secret/info/lfs/objects/batch".parse().unwrap();
+        assert_eq!(
+            request_authority(&uri, &headers_with_host("localhost:18443")).as_deref(),
+            Some("localhost:18443")
+        );
+    }
+
+    #[test]
+    fn authority_from_uri_without_host_header() {
+        // HTTP/2 requests carry the authority in the `:authority` pseudo-header.
+        let uri: Uri = "https://localhost:18443/bob/secret/info/lfs/objects/batch"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            request_authority(&uri, &HeaderMap::new()).as_deref(),
+            Some("localhost:18443")
+        );
+    }
+
+    #[test]
+    fn authority_from_uri_takes_precedence() {
+        let uri: Uri = "https://example.com/bob/secret/info/lfs/objects/batch"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            request_authority(&uri, &headers_with_host("other.example")).as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn authority_strips_userinfo() {
+        let uri: Uri = "https://bob:password@[::1]:8443/info/lfs".parse().unwrap();
+        assert_eq!(
+            request_authority(&uri, &HeaderMap::new()).as_deref(),
+            Some("[::1]:8443")
+        );
+    }
+
+    #[test]
+    fn authority_missing() {
+        let uri: Uri = "/info/lfs".parse().unwrap();
+        assert_eq!(request_authority(&uri, &HeaderMap::new()), None);
+        assert_eq!(request_authority(&uri, &headers_with_host("")), None);
     }
 }
